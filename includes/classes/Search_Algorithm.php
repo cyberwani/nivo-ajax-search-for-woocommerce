@@ -307,8 +307,14 @@ class Search_Algorithm {
         $n             = '%';
         $token_groups  = array();
 
-        // Every word must match somewhere (title, content, excerpt or SKU), in any
-        // order and in any field: "premium hoodie" finds "Premium Red Hoodie".
+        // Term names (category, tag, brand, attributes, custom taxonomies) and custom
+        // fields the preset searches — same scope as the index-first path.
+        $term_taxonomies = self::taxonomies_for_fields( $search_fields );
+        $meta_keys       = self::meta_keys_for_fields( $search_fields );
+
+        // Every word must match somewhere (title, content, excerpt, SKU, terms or
+        // custom fields), in any order and in any field: "premium hoodie" finds
+        // "Premium Red Hoodie".
         foreach ( self::tokenize_query( $search_term ) as $token ) {
             $escaped         = $wpdb->esc_like( $token );
             $term_conditions = array();
@@ -335,6 +341,26 @@ class Search_Algorithm {
                 $term_conditions[] = $wpdb->prepare( 'variation_sku_meta.meta_value LIKE %s', $n . $escaped . $n );
             }
 
+            // Term names: one subquery per word, so no extra joins multiply rows.
+            if ( ! empty( $term_taxonomies ) ) {
+                $tax_ph            = implode( ', ', array_fill( 0, count( $term_taxonomies ), '%s' ) );
+                $term_conditions[] = $wpdb->prepare(
+                    // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table names and placeholders only.
+                    "{$wpdb->posts}.ID IN (SELECT nivo_tr.object_id FROM {$wpdb->term_relationships} AS nivo_tr INNER JOIN {$wpdb->term_taxonomy} AS nivo_tt ON nivo_tt.term_taxonomy_id = nivo_tr.term_taxonomy_id INNER JOIN {$wpdb->terms} AS nivo_t ON nivo_t.term_id = nivo_tt.term_id WHERE nivo_tt.taxonomy IN ({$tax_ph}) AND nivo_t.name LIKE %s)",
+                    array_merge( $term_taxonomies, array( $n . $escaped . $n ) )
+                );
+            }
+
+            // Custom fields.
+            if ( ! empty( $meta_keys ) ) {
+                $key_ph            = implode( ', ', array_fill( 0, count( $meta_keys ), '%s' ) );
+                $term_conditions[] = $wpdb->prepare(
+                    // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name and placeholders only.
+                    "{$wpdb->posts}.ID IN (SELECT nivo_pm.post_id FROM {$wpdb->postmeta} AS nivo_pm WHERE nivo_pm.meta_key IN ({$key_ph}) AND nivo_pm.meta_value LIKE %s)",
+                    array_merge( $meta_keys, array( $n . $escaped . $n ) )
+                );
+            }
+
             if ( ! empty( $term_conditions ) ) {
                 $token_groups[] = '(' . implode( ' OR ', $term_conditions ) . ')';
             }
@@ -342,13 +368,27 @@ class Search_Algorithm {
 
         $term_conditions = $token_groups;
 
-        if ( ! empty( $term_conditions ) ) {
+        // Product ID: the whole search is the ID ("1234" or "#1234").
+        $id_sql = '';
+        if ( in_array( 'id', $search_fields, true ) && preg_match( '/^#?(\d{1,20})$/', trim( (string) $search_term, " \n\r\t\v\0" ), $id_match ) ) {
+            $id_sql = $wpdb->prepare( "{$wpdb->posts}.ID = %d", (int) $id_match[1] );
+        }
+
+        if ( ! empty( $term_conditions ) || '' !== $id_sql ) {
             // The posts_search filter is designed to replace the search clause.
             // We replace it entirely so our custom field conditions (SKU, excerpt,
             // variation SKU, meta joins) are the sole search logic. meta_query and
             // tax_query conditions are added via separate filter hooks and are not
             // passed through posts_search, so replacing here does not affect them.
-            $where = ' AND (' . implode( ' AND ', $term_conditions ) . ') ';
+            $parts = array();
+            if ( ! empty( $term_conditions ) ) {
+                $parts[] = '(' . implode( ' AND ', $term_conditions ) . ')';
+            }
+            if ( '' !== $id_sql ) {
+                $parts[] = $id_sql;
+            }
+
+            $where = ' AND (' . implode( ' OR ', $parts ) . ') ';
 
             // Honour the configured post types / statuses (defaults: product, publish)
             // instead of hardcoding them, so the nivo_search_args filter can broaden scope.
@@ -457,6 +497,57 @@ class Search_Algorithm {
             $like . '%',
             '%' . $like . '%'
         );
+    }
+
+    /**
+     * Taxonomies whose term names the WP_Query path matches for a set of search fields.
+     *
+     * @since 2.2.0
+     *
+     * @param string[] $search_fields Search fields.
+     * @return string[]
+     */
+    private static function taxonomies_for_fields( $search_fields ) {
+        $taxonomies = array();
+
+        foreach ( (array) $search_fields as $field ) {
+            $field = (string) $field;
+
+            if ( 'category' === $field ) {
+                $taxonomies[] = 'product_cat';
+            } elseif ( 'tag' === $field ) {
+                $taxonomies[] = 'product_tag';
+            } elseif ( 'brand' === $field ) {
+                $taxonomies[] = Index_Fields::get_brand_taxonomy();
+            } elseif ( 'attributes' === $field && function_exists( 'wc_get_attribute_taxonomy_names' ) ) {
+                // Global (taxonomy) attributes; per-product custom attributes are matched by the index only.
+                $taxonomies = array_merge( $taxonomies, wc_get_attribute_taxonomy_names() );
+            } elseif ( 0 === strpos( $field, 'tax:' ) ) {
+                $taxonomies[] = substr( $field, 4 );
+            }
+        }
+
+        return array_values( array_unique( array_filter( $taxonomies, 'taxonomy_exists' ) ) );
+    }
+
+    /**
+     * Custom field keys the WP_Query path matches for a set of search fields.
+     *
+     * @since 2.2.0
+     *
+     * @param string[] $search_fields Search fields.
+     * @return string[]
+     */
+    private static function meta_keys_for_fields( $search_fields ) {
+        $keys = array();
+
+        foreach ( (array) $search_fields as $field ) {
+            if ( 0 === strpos( (string) $field, 'meta:' ) ) {
+                $keys[] = substr( (string) $field, 5 );
+            }
+        }
+
+        return array_values( array_unique( array_filter( $keys, 'strlen' ) ) );
     }
 
     /**

@@ -66,6 +66,22 @@ class Helper {
     }
     
     /**
+     * Preset settings safe to print in the page (data-preset-settings).
+     *
+     * Drops the Scope lists (custom field keys, taxonomies): the front end does not
+     * use them and meta key names should not be public.
+     *
+     * @since 2.2.0
+     * @param array $settings Preset settings.
+     * @return array
+     */
+    public static function public_preset_settings( $settings ) {
+        unset( $settings['search_custom_fields'], $settings['search_taxonomies'] );
+
+        return $settings;
+    }
+
+    /**
      * Get preset style settings only
      *
      * @since 1.0.0
@@ -237,6 +253,14 @@ class Helper {
             'search_in_content'         => 1,
             'search_in_excerpt'         => 1,
             'search_in_attributes'      => 1,
+            'search_in_category'        => 0,
+            'search_in_tag'             => 0,
+            'search_in_id'              => 0,
+            'search_in_brand'           => 0,
+            'search_in_taxonomies'      => 0,
+            'search_taxonomies'         => array(),
+            'search_in_custom_fields'   => 0,
+            'search_custom_fields'      => array(),
             'search_product_categories' => 1,
             'search_product_tags'       => 0,
             'exclude_out_of_stock'      => 0,

@@ -135,7 +135,7 @@ class Shortcode {
             self::$used_presets_style[$preset_id] = $preset_style_settings;
         }
 
-        $settings_compress = ! empty( $preset_settings ) ? wp_json_encode( $preset_settings ) : '{}';
+        $settings_compress = ! empty( $preset_settings ) ? wp_json_encode( Helper::public_preset_settings( $preset_settings ) ) : '{}';
 
         // Build container class: base + preset-specific + custom class from shortcode attr.
         $container_classes = 'nivo-ajax-search-container' . $preset_class . ' nivo-results-layout-' . $results_layout;

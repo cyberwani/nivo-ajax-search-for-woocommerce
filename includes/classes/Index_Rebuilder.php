@@ -130,6 +130,8 @@ class Index_Rebuilder {
 				'total'     => self::count_products(),
 				'started'   => time(),
 				'error'     => '',
+				// The Index settings this build uses (see Index_Fields::mark_built()).
+				'config'    => Index_Fields::config(),
 			)
 		);
 		self::save_state( $state );
@@ -266,6 +268,8 @@ class Index_Rebuilder {
 		update_option( 'nivo_search_index_last_rebuilt', time() );
 		update_option( 'nivo_search_index_count', (int) $state['processed'] );
 		update_option( 'nivo_search_index_has_content', apply_filters( 'nivo_search_index_content', true ) ? 1 : 0 );
+		// Record what this index holds before switching the index-first search on.
+		Index_Fields::mark_built( isset( $state['config'] ) && is_array( $state['config'] ) ? $state['config'] : null );
 		update_option( 'nivo_search_index_version', Product_Indexer::INDEX_VERSION );
 
 		$state['status'] = 'done';

@@ -278,10 +278,24 @@ class Search_Preset_CPT {
                     'search_in_attributes'      => array( __( 'Search in Attributes (size, colour, material...)', 'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds products by attribute values, such as "red" or "XL".', 'nivo-ajax-search-for-woocommerce' ) ),
                     'search_in_content'         => array( __( 'Search in Description',          'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Also matches words from the first part of the full description. Turn off if descriptions bring in unrelated results.', 'nivo-ajax-search-for-woocommerce' ) ),
                     'search_in_excerpt'         => array( __( 'Search in Short Description',    'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Also matches words in the short description.', 'nivo-ajax-search-for-woocommerce' ) ),
+                    'search_in_category'        => array( __( 'Search in Category',             'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds products by the names of their categories.', 'nivo-ajax-search-for-woocommerce' ) ),
+                    'search_in_tag'             => array( __( 'Search in Tag',                  'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds products by the names of their tags.', 'nivo-ajax-search-for-woocommerce' ) ),
+                    'search_in_id'              => array( __( 'Search in ID',                   'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds a product when the whole search is its ID, e.g. "1234" or "#1234".', 'nivo-ajax-search-for-woocommerce' ) ),
+                    'search_in_brand'           => array( __( 'Search in Brand',                'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds products by the names of their brands.', 'nivo-ajax-search-for-woocommerce' ) ),
+                    'search_in_taxonomies'      => array( __( 'Search in Taxonomies',           'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds products by term names in the taxonomies you pick below.', 'nivo-ajax-search-for-woocommerce' ) ),
+                    'search_in_custom_fields'   => array( __( 'Search in Custom Fields',        'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Finds products by the values of the custom fields you pick below.', 'nivo-ajax-search-for-woocommerce' ) ),
                     'exclude_out_of_stock'      => array( __( 'Exclude Out of Stock Products',  'nivo-ajax-search-for-woocommerce' ), __( 'Scope', 'nivo-ajax-search-for-woocommerce' ), __( 'Hides products that are out of stock from the results.', 'nivo-ajax-search-for-woocommerce' ) ),
                     'search_product_categories' => array( __( 'Show Category Results',          'nivo-ajax-search-for-woocommerce' ), __( 'Results', 'nivo-ajax-search-for-woocommerce' ), __( 'Adds matching product categories as links above the products.', 'nivo-ajax-search-for-woocommerce' ) ),
                     'search_product_tags'       => array( __( 'Show Tag Results',               'nivo-ajax-search-for-woocommerce' ), __( 'Results', 'nivo-ajax-search-for-woocommerce' ), __( 'Adds matching product tags as links above the products.', 'nivo-ajax-search-for-woocommerce' ) ),
                 );
+                // Scope options whose data is not indexed (Settings → Index) are not offered.
+                // Their saved values are kept, so turning the data back on restores them.
+                foreach ( array_keys( Index_Fields::scope_map() ) as $scope_key ) {
+                    if ( ! Index_Fields::is_scope_available( $scope_key ) ) {
+                        unset( $config_toggles[ $scope_key ] );
+                    }
+                }
+
                 $last_key      = array_key_last( $config_toggles );
                 $current_group = '';
                 foreach ( $config_toggles as $key => $meta ) :
@@ -303,11 +317,18 @@ class Search_Preset_CPT {
                     </div>
                     <div class="nivo-setting-row__control">
                         <label class="nivo-gs-toggle">
-                            <input type="checkbox" name="nivo_settings[<?php echo esc_attr( $key ); ?>]" value="1" <?php echo $checked; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- checked() returns a safe attribute string. ?>>
+                            <input type="checkbox" name="nivo_settings[<?php echo esc_attr( $key ); ?>]" value="1" <?php echo $checked; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- checked() returns a safe attribute string. ?><?php echo in_array( $key, array( 'search_in_taxonomies', 'search_in_custom_fields' ), true ) ? ' data-nivo-reveal="nivo-scope-sub-' . esc_attr( $key ) . '"' : ''; ?>>
                             <span class="nivo-gs-toggle__slider"></span>
                         </label>
                     </div>
                 </div>
+                <?php
+                if ( 'search_in_taxonomies' === $key ) {
+                    $this->render_scope_taxonomies( $settings );
+                } elseif ( 'search_in_custom_fields' === $key ) {
+                    $this->render_scope_custom_fields( $settings );
+                }
+                ?>
                 <?php endforeach; ?>
             </div>
 
@@ -673,16 +694,40 @@ class Search_Preset_CPT {
             ) );
 
             // 2. Query Settings — merge form values over existing.
-            $query_settings = array_merge( $existing_query, array(
-                'search_in_title'           => isset( $settings['search_in_title'] ) ? 1 : 0,
-                'search_in_sku'             => isset( $settings['search_in_sku'] ) ? 1 : 0,
-                'search_in_content'         => isset( $settings['search_in_content'] ) ? 1 : 0,
-                'search_in_excerpt'         => isset( $settings['search_in_excerpt'] ) ? 1 : 0,
-                'search_in_attributes'      => isset( $settings['search_in_attributes'] ) ? 1 : 0,
+            $query_values = array(
                 'search_product_categories' => isset( $settings['search_product_categories'] ) ? 1 : 0,
                 'search_product_tags'       => isset( $settings['search_product_tags'] ) ? 1 : 0,
                 'exclude_out_of_stock'      => isset( $settings['exclude_out_of_stock'] ) ? 1 : 0,
-            ) );
+            );
+
+            // Scope options are only on the form when their data is indexed; keep the
+            // saved value of the others instead of switching them off.
+            foreach ( array_keys( Index_Fields::scope_map() ) as $scope_key ) {
+                if ( Index_Fields::is_scope_available( $scope_key ) ) {
+                    $query_values[ $scope_key ] = isset( $settings[ $scope_key ] ) ? 1 : 0;
+                }
+            }
+
+            if ( Index_Fields::is_scope_available( 'search_in_taxonomies' ) ) {
+                $query_values['search_taxonomies'] = array_values(
+                    array_intersect(
+                        Index_Fields::get_taxonomies(),
+                        array_map( 'sanitize_key', array_map( 'strval', (array) ( $settings['search_taxonomies'] ?? array() ) ) )
+                    )
+                );
+            }
+
+            if ( Index_Fields::is_scope_available( 'search_in_custom_fields' ) ) {
+                // Only keys set on the Index tab can be picked.
+                $query_values['search_custom_fields'] = array_values(
+                    array_intersect(
+                        Index_Fields::get_meta_keys(),
+                        array_map( 'strval', (array) ( $settings['search_custom_fields'] ?? array() ) )
+                    )
+                );
+            }
+
+            $query_settings = array_merge( $existing_query, $query_values );
 
             // 3. Display Settings — merge form values over existing.
             $display_settings = array_merge( $existing_display, array(
@@ -716,6 +761,55 @@ class Search_Preset_CPT {
             update_post_meta( $post_id, '_nivo_search_display',  $display_settings );
             update_post_meta( $post_id, '_nivo_search_style',    $style_settings );
         }
+    }
+
+    /**
+     * Taxonomy picker under "Search in Taxonomies": the indexed custom taxonomies.
+     *
+     * @since 2.2.0
+     * @param array $settings Preset settings.
+     * @return void
+     */
+    private function render_scope_taxonomies( $settings ) {
+        $labels  = Index_Fields::get_available_taxonomies();
+        $picked  = (array) ( $settings['search_taxonomies'] ?? array() );
+        ?>
+        <div class="nivo-setting-row nivo-setting-row--sub" id="nivo-scope-sub-search_in_taxonomies">
+            <div class="nivo-setting-row__info">
+                <p class="nivo-setting-row__desc"><?php esc_html_e( 'Taxonomies to search. Tick none to search every indexed taxonomy.', 'nivo-ajax-search-for-woocommerce' ); ?></p>
+                <?php foreach ( Index_Fields::get_taxonomies() as $taxonomy ) : ?>
+                <label style="display:block;margin:3px 0;">
+                    <input type="checkbox" name="nivo_settings[search_taxonomies][]" value="<?php echo esc_attr( $taxonomy ); ?>" <?php checked( in_array( $taxonomy, $picked, true ) ); ?>>
+                    <?php echo esc_html( isset( $labels[ $taxonomy ] ) ? $labels[ $taxonomy ] : $taxonomy ); ?> <code><?php echo esc_html( $taxonomy ); ?></code>
+                </label>
+                <?php endforeach; ?>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
+     * Custom field picker under "Search in Custom Fields": the keys set on the Index tab.
+     *
+     * @since 2.2.0
+     * @param array $settings Preset settings.
+     * @return void
+     */
+    private function render_scope_custom_fields( $settings ) {
+        $picked = (array) ( $settings['search_custom_fields'] ?? array() );
+        ?>
+        <div class="nivo-setting-row nivo-setting-row--sub" id="nivo-scope-sub-search_in_custom_fields">
+            <div class="nivo-setting-row__info">
+                <p class="nivo-setting-row__desc"><?php esc_html_e( 'Custom fields to search. Tick none to search every indexed custom field. Add more on the Index settings tab.', 'nivo-ajax-search-for-woocommerce' ); ?></p>
+                <?php foreach ( Index_Fields::get_meta_keys() as $meta_key ) : ?>
+                <label style="display:block;margin:3px 0;">
+                    <input type="checkbox" name="nivo_settings[search_custom_fields][]" value="<?php echo esc_attr( $meta_key ); ?>" <?php checked( in_array( $meta_key, $picked, true ) ); ?>>
+                    <code><?php echo esc_html( $meta_key ); ?></code>
+                </label>
+                <?php endforeach; ?>
+            </div>
+        </div>
+        <?php
     }
 
     /**

@@ -111,7 +111,7 @@ class Gutenberg_Block {
             $inline_styles = $this->generate_preset_styles($preset_id, $preset_style_settings);
         }
         
-        $settings_compress = !empty($preset_settings) ? json_encode($preset_settings) : '{}';
+        $settings_compress = !empty($preset_settings) ? json_encode( Helper::public_preset_settings( $preset_settings ) ) : '{}';
         
         $output = '';
         if ($inline_styles) {

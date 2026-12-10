@@ -108,6 +108,11 @@ $options = array(
 	// Index engine options (Phase 4).
 	'nivo_search_index_last_rebuilt',
 	'nivo_search_index_count',
+	// Indexed Content settings (v2.2.0).
+	'nivo_search_index_fields',
+	'nivo_search_index_taxonomies',
+	'nivo_search_index_meta_keys',
+	'nivo_search_index_built',
 );
 
 foreach ( $options as $option ) {

@@ -326,6 +326,7 @@ final class Nivo_Ajax_Search {
 			$this->admin_settings       = new Admin_Settings();
 			$this->search_optimization  = new Search_Optimization();
 			new Ranking_Admin();
+			new Index_Admin();
 		}
 
 		// Search results page + seamless theme integration (front-end only).
@@ -665,6 +666,7 @@ final class Nivo_Ajax_Search {
 	 * Get search fields from settings
 	 *
 	 * @since 1.0.0
+	 * @since 2.2.0 Category, tag, ID, brand, custom taxonomies and custom fields; limited to indexed data.
 	 * @param array $preset_settings Preset settings
 	 * @return array Search fields
 	 */
@@ -672,22 +674,8 @@ final class Nivo_Ajax_Search {
 		$fields = array();
 
 		if ( ! empty( $preset_settings ) ) {
-			// Use preset settings
-			if ( ! empty( $preset_settings['search_in_title'] ) ) {
-				$fields[] = 'title';
-			}
-			if ( ! empty( $preset_settings['search_in_content'] ) ) {
-				$fields[] = 'content';
-			}
-			if ( ! empty( $preset_settings['search_in_excerpt'] ) ) {
-				$fields[] = 'excerpt';
-			}
-			if ( ! empty( $preset_settings['search_in_sku'] ) ) {
-				$fields[] = 'sku';
-			}
-			if ( ! empty( $preset_settings['search_in_attributes'] ) ) {
-				$fields[] = 'attributes';
-			}
+			// The preset's Scope, limited to data enabled on the Index settings tab.
+			$fields = Index_Fields::search_fields_for( $preset_settings );
 		}
 
 		// Fallback to title if no fields selected

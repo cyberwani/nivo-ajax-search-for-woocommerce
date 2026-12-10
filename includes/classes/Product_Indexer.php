@@ -2,10 +2,11 @@
 /**
  * Product Index Manager
  *
- * Builds and maintains the wp_nivo_search_index table used by Fuzzy_Search.
- * Each published product is tokenised into individual word tokens, stored with
- * a field label (title, sku, category, tag) and a weight. The index is kept
- * up to date automatically via WordPress post-save and delete hooks.
+ * Builds and maintains the wp_nivo_search_index table used by the index-first
+ * search and Fuzzy_Search. Each published product is tokenised into individual
+ * word tokens, stored with a field label and a weight. Which product data is
+ * indexed is set on the Index settings tab (see Index_Fields). The index is kept
+ * up to date automatically via post, term and post meta hooks.
  *
  * @package NivoSearch
  * @since 2.0.2
@@ -45,11 +46,54 @@ class Product_Indexer {
 	 * Index layout version. Bump when the stored tokens change shape so the
 	 * index-first search path stays off until the index has been rebuilt.
 	 * 3 = adds product codes (GTIN/UPC/EAN/ISBN) and attribute values.
+	 * 4 = short description stored as 'excerpt' (was 'content'); optional ID, brand,
+	 *     custom taxonomy and custom field rows (see Index_Fields).
 	 *
 	 * @since 2.0.8
 	 * @var int
 	 */
-	const INDEX_VERSION = 3;
+	const INDEX_VERSION = 4;
+
+	/**
+	 * Hook that re-indexes a list of products in the background.
+	 *
+	 * @since 2.2.0
+	 * @var string
+	 */
+	const REINDEX_HOOK = 'nivo_search_reindex_products';
+
+	/**
+	 * Products re-indexed in the same request when their terms or custom fields
+	 * change; larger sets go to the background.
+	 *
+	 * @since 2.2.0
+	 * @var int
+	 */
+	const INLINE_REINDEX_LIMIT = 50;
+
+	/**
+	 * Maximum tokens stored per custom field value.
+	 *
+	 * @since 2.2.0
+	 * @var int
+	 */
+	const MAX_META_TOKENS = 20;
+
+	/**
+	 * Products waiting to be re-indexed at the end of the request.
+	 *
+	 * @since 2.2.0
+	 * @var array<int,true>
+	 */
+	private static $pending = array();
+
+	/**
+	 * Term names before an edit, so only a real rename triggers a re-index.
+	 *
+	 * @since 2.2.0
+	 * @var array<int,string>
+	 */
+	private static $names_before_edit = array();
 
 	/**
 	 * Maximum unique description tokens stored per product (keeps the table small).
@@ -79,8 +123,8 @@ class Product_Indexer {
 	 *   id           – auto-increment primary key
 	 *   product_id   – references wp_posts.ID
 	 *   token        – individual word/term in lowercase (max 200 chars)
-	 *   field        – where the token came from: title | sku | category | tag
-	 *   weight       – relevance weight (title=3, sku=3, category=2, tag=1)
+	 *   field        – where the token came from (see Index_Fields)
+	 *   weight       – relevance weight (title=3, sku=3, brand/category/attribute=2, others 1)
 	 *
 	 * @since 2.0.2
 	 * @return void
@@ -158,6 +202,18 @@ class Product_Indexer {
 
 		// Full import finished — also bump the search result cache.
 		add_action( 'woocommerce_product_import_inserted', array( 'NivoSearch\Nivo_Ajax_Search', 'invalidate_search_cache' ), 20 );
+
+		// Indexed terms and custom fields can change without a product save
+		// (bulk edit, term rename, plugins saving meta after save_post_product).
+		add_action( 'set_object_terms',  array( $this, 'on_object_terms_set' ), 10, 6 );
+		add_action( 'edit_terms',        array( $this, 'on_term_editing' ),     10, 2 );
+		add_action( 'edited_term',       array( $this, 'on_term_changed' ),     10, 3 );
+		add_action( 'pre_delete_term',   array( $this, 'on_term_deleting' ),    10, 2 );
+		add_action( 'added_post_meta',   array( $this, 'on_meta_changed' ),     10, 3 );
+		add_action( 'updated_post_meta', array( $this, 'on_meta_changed' ),     10, 3 );
+		add_action( 'deleted_post_meta', array( $this, 'on_meta_changed' ),     10, 3 );
+		add_action( self::REINDEX_HOOK,  array( $this, 'reindex_products' ),    10, 1 );
+		add_action( 'shutdown',          array( $this, 'flush_pending' ) );
 	}
 
 	/**
@@ -250,80 +306,87 @@ class Product_Indexer {
 		// Remove stale rows first.
 		$this->deindex_product( $product_id );
 
+		// The product is (re)indexed now: no need to do it again at the end of the request.
+		unset( self::$pending[ (int) $product_id ] );
+
 		$rows = array();
 
 		// Title tokens (weight 3).
-		foreach ( $this->tokenize( $product->get_name() ) as $token ) {
-			$rows[] = array( 'token' => $token, 'field' => 'title', 'weight' => 3 );
+		if ( Index_Fields::is_enabled( 'title' ) ) {
+			foreach ( $this->tokenize( $product->get_name() ) as $token ) {
+				$rows[] = array( 'token' => $token, 'field' => 'title', 'weight' => 3 );
+			}
 		}
 
+		$index_sku   = Index_Fields::is_enabled( 'sku' );
+		$index_codes = Index_Fields::is_enabled( 'codes' );
+
 		// SKU tokens (weight 3) — also store the full SKU as a single token.
-		$sku = $product->get_sku();
-		if ( $sku ) {
-			$sku_lower = strtolower( $sku );
-			$rows[]    = array( 'token' => $sku_lower, 'field' => 'sku', 'weight' => 3 );
-			foreach ( $this->tokenize( $sku ) as $token ) {
-				$rows[] = array( 'token' => $token, 'field' => 'sku', 'weight' => 3 );
-			}
+		if ( $index_sku ) {
+			$rows = array_merge( $rows, $this->sku_rows( $product->get_sku() ) );
 		}
 
 		// GTIN / UPC / EAN / ISBN on the product itself.
-		$rows = array_merge( $rows, $this->code_rows( $product_id ) );
+		if ( $index_codes ) {
+			$rows = array_merge( $rows, $this->code_rows( $product_id ) );
+		}
 
 		// Attribute values (size, colour, material...).
-		$rows = array_merge( $rows, $this->attribute_rows( $product ) );
+		if ( Index_Fields::is_enabled( 'attributes' ) ) {
+			$rows = array_merge( $rows, $this->attribute_rows( $product ) );
+		}
 
-		// Variation SKUs (weight 3) — a variation SKU match returns the parent product.
-		if ( $product->is_type( 'variable' ) ) {
+		// Variation SKUs and codes (weight 3) — a variation match returns the parent product.
+		if ( ( $index_sku || $index_codes ) && $product->is_type( 'variable' ) ) {
 			foreach ( $product->get_children() as $child_id ) {
-				$rows = array_merge( $rows, $this->code_rows( $child_id ) );
-
-				$child_sku = get_post_meta( $child_id, '_sku', true );
-				if ( '' !== (string) $child_sku ) {
-					$rows[] = array( 'token' => strtolower( $child_sku ), 'field' => 'sku', 'weight' => 3 );
-					foreach ( $this->tokenize( $child_sku ) as $token ) {
-						$rows[] = array( 'token' => $token, 'field' => 'sku', 'weight' => 3 );
-					}
+				if ( $index_codes ) {
+					$rows = array_merge( $rows, $this->code_rows( $child_id ) );
+				}
+				if ( $index_sku ) {
+					$rows = array_merge( $rows, $this->sku_rows( get_post_meta( $child_id, '_sku', true ) ) );
 				}
 			}
 		}
 
-		// Description tokens (weight 1) — first words of the short + full description,
+		// Description (weight 1) and short description (weight 1) — first words only,
 		// capped so the index stays small on large catalogs.
 		if ( apply_filters( 'nivo_search_index_content', true ) ) {
-			$description = wp_strip_all_tags( $product->get_short_description() . ' ' . mb_substr( $product->get_description(), 0, 1500 ) );
-			$count       = 0;
-			$limit       = (int) apply_filters( 'nivo_search_index_content_token_limit', self::MAX_CONTENT_TOKENS );
-			foreach ( array_unique( $this->tokenize( $description ) ) as $token ) {
-				if ( $count >= $limit ) {
-					break;
-				}
-				if ( strlen( $token ) < 3 ) {
-					continue;
-				}
-				$rows[] = array( 'token' => $token, 'field' => 'content', 'weight' => 1 );
-				++$count;
+			if ( Index_Fields::is_enabled( 'content' ) ) {
+				$rows = array_merge( $rows, $this->content_rows( mb_substr( $product->get_description(), 0, 1500 ), 'content' ) );
+			}
+			if ( Index_Fields::is_enabled( 'excerpt' ) ) {
+				$rows = array_merge( $rows, $this->content_rows( $product->get_short_description(), 'excerpt' ) );
 			}
 		}
 
 		// Category tokens (weight 2).
-		$cats = wp_get_post_terms( $product_id, 'product_cat', array( 'fields' => 'names' ) );
-		if ( ! is_wp_error( $cats ) ) {
-			foreach ( $cats as $cat_name ) {
-				foreach ( $this->tokenize( $cat_name ) as $token ) {
-					$rows[] = array( 'token' => $token, 'field' => 'category', 'weight' => 2 );
-				}
-			}
+		if ( Index_Fields::is_enabled( 'category' ) ) {
+			$rows = array_merge( $rows, $this->term_rows( $product_id, 'product_cat', 'category', 2 ) );
 		}
 
 		// Tag tokens (weight 1).
-		$tags = wp_get_post_terms( $product_id, 'product_tag', array( 'fields' => 'names' ) );
-		if ( ! is_wp_error( $tags ) ) {
-			foreach ( $tags as $tag_name ) {
-				foreach ( $this->tokenize( $tag_name ) as $token ) {
-					$rows[] = array( 'token' => $token, 'field' => 'tag', 'weight' => 1 );
-				}
-			}
+		if ( Index_Fields::is_enabled( 'tag' ) ) {
+			$rows = array_merge( $rows, $this->term_rows( $product_id, 'product_tag', 'tag', 1 ) );
+		}
+
+		// Product ID (weight 3) — matched only when the whole search is the ID (see Index_Query).
+		if ( Index_Fields::is_enabled( 'id' ) ) {
+			$rows[] = array( 'token' => (string) (int) $product_id, 'field' => 'id', 'weight' => 3 );
+		}
+
+		// Brand names (weight 2).
+		if ( Index_Fields::is_enabled( 'brand' ) ) {
+			$rows = array_merge( $rows, $this->term_rows( $product_id, Index_Fields::get_brand_taxonomy(), 'brand', 2 ) );
+		}
+
+		// Custom product taxonomies (weight 1), one label per taxonomy so presets can pick.
+		foreach ( Index_Fields::get_taxonomies() as $taxonomy ) {
+			$rows = array_merge( $rows, $this->term_rows( $product_id, $taxonomy, Index_Fields::taxonomy_label( $taxonomy ), 1 ) );
+		}
+
+		// Custom fields (weight 1), one label per meta key so presets can pick.
+		foreach ( Index_Fields::get_meta_keys() as $meta_key ) {
+			$rows = array_merge( $rows, $this->meta_rows( $product_id, $meta_key ) );
 		}
 
 		/**
@@ -437,8 +500,9 @@ class Product_Indexer {
 
 		update_option( 'nivo_search_index_last_rebuilt', time() );
 		update_option( 'nivo_search_index_count', $count );
-		update_option( 'nivo_search_index_version', self::INDEX_VERSION );
 		update_option( 'nivo_search_index_has_content', apply_filters( 'nivo_search_index_content', true ) ? 1 : 0 );
+		Index_Fields::mark_built();
+		update_option( 'nivo_search_index_version', self::INDEX_VERSION );
 
 		return $count;
 	}
@@ -469,6 +533,355 @@ class Product_Indexer {
 		$last_rebuilt = (int) get_option( 'nivo_search_index_last_rebuilt', 0 );
 
 		return compact( 'indexed', 'total', 'last_rebuilt' );
+	}
+
+	/**
+	 * Index rows for a SKU: the whole SKU as one token plus its pieces.
+	 *
+	 * @since 2.2.0
+	 * @param string $sku SKU.
+	 * @return array[] Rows of token/field/weight.
+	 */
+	private function sku_rows( $sku ) {
+		$sku = trim( (string) $sku, " \n\r\t\v\0" );
+		if ( '' === $sku ) {
+			return array();
+		}
+
+		$rows = array( array( 'token' => strtolower( $sku ), 'field' => 'sku', 'weight' => 3 ) );
+		foreach ( $this->tokenize( $sku ) as $token ) {
+			$rows[] = array( 'token' => $token, 'field' => 'sku', 'weight' => 3 );
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Index rows for description text: unique words of 3+ characters, capped.
+	 *
+	 * @since 2.2.0
+	 * @param string $text  HTML or plain text.
+	 * @param string $field Index field label (content | excerpt).
+	 * @return array[] Rows of token/field/weight.
+	 */
+	private function content_rows( $text, $field ) {
+		$rows  = array();
+		$count = 0;
+		$limit = (int) apply_filters( 'nivo_search_index_content_token_limit', self::MAX_CONTENT_TOKENS, $field );
+
+		foreach ( array_unique( $this->tokenize( wp_strip_all_tags( (string) $text ) ) ) as $token ) {
+			if ( $count >= $limit ) {
+				break;
+			}
+			if ( strlen( $token ) < 3 ) {
+				continue;
+			}
+			$rows[] = array( 'token' => $token, 'field' => $field, 'weight' => 1 );
+			++$count;
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Index rows for the names of a product's terms in one taxonomy.
+	 *
+	 * @since 2.2.0
+	 * @param int    $product_id Product ID.
+	 * @param string $taxonomy   Taxonomy.
+	 * @param string $field      Index field label.
+	 * @param int    $weight     Weight.
+	 * @return array[] Rows of token/field/weight.
+	 */
+	private function term_rows( $product_id, $taxonomy, $field, $weight ) {
+		if ( '' === (string) $taxonomy || ! taxonomy_exists( $taxonomy ) ) {
+			return array();
+		}
+
+		$names = wp_get_post_terms( $product_id, $taxonomy, array( 'fields' => 'names' ) );
+		if ( is_wp_error( $names ) ) {
+			return array();
+		}
+
+		$rows = array();
+		foreach ( (array) $names as $name ) {
+			foreach ( $this->tokenize( (string) $name ) as $token ) {
+				$rows[] = array( 'token' => $token, 'field' => $field, 'weight' => $weight );
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Index rows for one custom field.
+	 *
+	 * Scalar values and arrays of scalars are indexed; objects are skipped. Short
+	 * values are also stored whole, so codes like "AB-1234" match as typed.
+	 *
+	 * @since 2.2.0
+	 * @param int    $product_id Product ID.
+	 * @param string $meta_key   Meta key.
+	 * @return array[] Rows of token/field/weight.
+	 */
+	private function meta_rows( $product_id, $meta_key ) {
+		$field  = Index_Fields::meta_label( $meta_key );
+		$values = array();
+
+		foreach ( (array) get_post_meta( $product_id, $meta_key, false ) as $value ) {
+			if ( is_array( $value ) ) {
+				array_walk_recursive(
+					$value,
+					static function ( $item ) use ( &$values ) {
+						if ( is_scalar( $item ) ) {
+							$values[] = (string) $item;
+						}
+					}
+				);
+			} elseif ( is_scalar( $value ) ) {
+				$values[] = (string) $value;
+			}
+		}
+
+		$rows  = array();
+		$limit = (int) apply_filters( 'nivo_search_index_meta_token_limit', self::MAX_META_TOKENS, $meta_key );
+
+		foreach ( $values as $value ) {
+			$value = trim( wp_strip_all_tags( $value ), " \n\r\t\v\0" );
+			if ( '' === $value ) {
+				continue;
+			}
+
+			if ( mb_strlen( $value ) <= 64 && preg_match( '/[^\p{L}\p{N}\s]/u', $value ) ) {
+				$rows[] = array( 'token' => mb_strtolower( $value ), 'field' => $field, 'weight' => 1 );
+			}
+
+			$count = 0;
+			foreach ( array_unique( $this->tokenize( $value ) ) as $token ) {
+				if ( $count >= $limit ) {
+					break;
+				}
+				$rows[] = array( 'token' => $token, 'field' => $field, 'weight' => 1 );
+				++$count;
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * A product's terms changed: re-index it when the taxonomy is indexed.
+	 *
+	 * @since 2.2.0
+	 * @param int    $object_id  Object ID.
+	 * @param array  $terms      Terms.
+	 * @param array  $tt_ids     New term taxonomy IDs.
+	 * @param string $taxonomy   Taxonomy.
+	 * @param bool   $append     Append mode.
+	 * @param array  $old_tt_ids Previous term taxonomy IDs.
+	 * @return void
+	 */
+	public function on_object_terms_set( $object_id, $terms, $tt_ids, $taxonomy, $append, $old_tt_ids ) {
+		if ( ! self::is_indexed_taxonomy( $taxonomy ) ) {
+			return;
+		}
+
+		$new = array_map( 'intval', (array) $tt_ids );
+		$old = array_map( 'intval', (array) $old_tt_ids );
+		sort( $new );
+		sort( $old );
+
+		if ( $new !== $old && 'product' === get_post_type( $object_id ) ) {
+			self::queue_reindex( array( (int) $object_id ) );
+		}
+	}
+
+	/**
+	 * Remember a term's name before it is edited.
+	 *
+	 * @since 2.2.0
+	 * @param int    $term_id  Term ID.
+	 * @param string $taxonomy Taxonomy.
+	 * @return void
+	 */
+	public function on_term_editing( $term_id, $taxonomy ) {
+		if ( ! self::is_indexed_taxonomy( $taxonomy ) ) {
+			return;
+		}
+
+		$term = get_term( (int) $term_id, $taxonomy );
+		if ( $term instanceof \WP_Term ) {
+			self::$names_before_edit[ (int) $term_id ] = $term->name;
+		}
+	}
+
+	/**
+	 * A term was renamed: re-index the products that use it.
+	 *
+	 * Edits that keep the name (description, slug, parent) change nothing in the index.
+	 *
+	 * @since 2.2.0
+	 * @param int    $term_id  Term ID.
+	 * @param int    $tt_id    Term taxonomy ID.
+	 * @param string $taxonomy Taxonomy.
+	 * @return void
+	 */
+	public function on_term_changed( $term_id, $tt_id, $taxonomy ) {
+		if ( ! self::is_indexed_taxonomy( $taxonomy ) ) {
+			return;
+		}
+
+		$term_id = (int) $term_id;
+		if ( isset( self::$names_before_edit[ $term_id ] ) ) {
+			$term   = get_term( $term_id, $taxonomy );
+			$before = self::$names_before_edit[ $term_id ];
+			unset( self::$names_before_edit[ $term_id ] );
+
+			if ( $term instanceof \WP_Term && $term->name === $before ) {
+				return;
+			}
+		}
+
+		self::reindex_term_products( $term_id, $taxonomy );
+	}
+
+	/**
+	 * Queue a re-index of every product that has a term.
+	 *
+	 * @since 2.2.0
+	 * @param int    $term_id  Term ID.
+	 * @param string $taxonomy Taxonomy.
+	 * @return void
+	 */
+	private static function reindex_term_products( $term_id, $taxonomy ) {
+		$ids = get_objects_in_term( (int) $term_id, $taxonomy );
+		if ( ! is_wp_error( $ids ) ) {
+			self::queue_reindex( array_map( 'intval', (array) $ids ) );
+		}
+	}
+
+	/**
+	 * A term is about to be deleted: re-index its products once it is gone.
+	 *
+	 * The products have to be read before the term is removed.
+	 *
+	 * @since 2.2.0
+	 * @param int    $term_id  Term ID.
+	 * @param string $taxonomy Taxonomy.
+	 * @return void
+	 */
+	public function on_term_deleting( $term_id, $taxonomy ) {
+		if ( self::is_indexed_taxonomy( $taxonomy ) ) {
+			self::reindex_term_products( (int) $term_id, $taxonomy );
+		}
+	}
+
+	/**
+	 * An indexed custom field changed on a product: re-index it at the end of the request.
+	 *
+	 * @since 2.2.0
+	 * @param int|int[] $meta_id   Meta ID(s).
+	 * @param int       $object_id Post ID.
+	 * @param string    $meta_key  Meta key.
+	 * @return void
+	 */
+	public function on_meta_changed( $meta_id, $object_id, $meta_key ) {
+		$keys = Index_Fields::get_meta_keys();
+		if ( empty( $keys ) || ! in_array( (string) $meta_key, $keys, true ) ) {
+			return;
+		}
+
+		if ( 'product' === get_post_type( $object_id ) ) {
+			self::queue_reindex( array( (int) $object_id ) );
+		}
+	}
+
+	/**
+	 * Re-index products: in this request for a few, in the background for many.
+	 *
+	 * @since 2.2.0
+	 * @param int[] $ids Product IDs.
+	 * @return void
+	 */
+	public static function queue_reindex( $ids ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'intval', (array) $ids ) ) ) );
+		if ( empty( $ids ) ) {
+			return;
+		}
+
+		if ( count( $ids ) + count( self::$pending ) <= self::INLINE_REINDEX_LIMIT ) {
+			foreach ( $ids as $id ) {
+				self::$pending[ $id ] = true;
+			}
+			return;
+		}
+
+		foreach ( array_chunk( $ids, 100 ) as $chunk ) {
+			if ( function_exists( 'as_enqueue_async_action' ) && apply_filters( 'nivo_search_use_action_scheduler', true ) ) {
+				as_enqueue_async_action( self::REINDEX_HOOK, array( $chunk ), 'nivo-search' );
+			} else {
+				wp_schedule_single_event( time() + 5, self::REINDEX_HOOK, array( $chunk ) );
+			}
+		}
+	}
+
+	/**
+	 * Re-index the products queued during this request.
+	 *
+	 * @since 2.2.0
+	 * @return void
+	 */
+	public function flush_pending() {
+		if ( empty( self::$pending ) ) {
+			return;
+		}
+
+		$ids           = array_keys( self::$pending );
+		self::$pending = array();
+
+		$this->reindex_products( $ids );
+	}
+
+	/**
+	 * Re-index (or remove) a list of products, then refresh the search cache.
+	 *
+	 * @since 2.2.0
+	 * @param int[] $ids Product IDs.
+	 * @return void
+	 */
+	public function reindex_products( $ids ) {
+		// Safe while a full rebuild runs: index_product() replaces a product's rows.
+		foreach ( array_map( 'intval', (array) $ids ) as $id ) {
+			$this->on_product_save( $id );
+		}
+
+		Nivo_Ajax_Search::invalidate_search_cache();
+	}
+
+	/**
+	 * Whether terms of a taxonomy are written to the index.
+	 *
+	 * @since 2.2.0
+	 * @param string $taxonomy Taxonomy.
+	 * @return bool
+	 */
+	private static function is_indexed_taxonomy( $taxonomy ) {
+		$taxonomy = (string) $taxonomy;
+
+		if ( 'product_cat' === $taxonomy ) {
+			return Index_Fields::is_enabled( 'category' );
+		}
+		if ( 'product_tag' === $taxonomy ) {
+			return Index_Fields::is_enabled( 'tag' );
+		}
+		if ( 0 === strpos( $taxonomy, 'pa_' ) ) {
+			return Index_Fields::is_enabled( 'attributes' );
+		}
+		if ( Index_Fields::is_enabled( 'brand' ) && Index_Fields::get_brand_taxonomy() === $taxonomy ) {
+			return true;
+		}
+
+		return in_array( $taxonomy, Index_Fields::get_taxonomies(), true );
 	}
 
 	/**

@@ -28,21 +28,6 @@ class Index_Query {
 	const MAX_TOKENS = 6;
 
 	/**
-	 * Map of search field name => index field label.
-	 *
-	 * @return array<string,string>
-	 */
-	private static function field_map() {
-		return array(
-			'title'   => 'title',
-			'sku'     => 'sku',
-			'content' => 'content',
-			'excerpt' => 'content',
-			'attributes' => 'attribute',
-		);
-	}
-
-	/**
 	 * Whether the index-first path may be used for this search.
 	 *
 	 * @param array $args Search arguments (search_fields, post_types).
@@ -67,14 +52,12 @@ class Index_Query {
 		}
 
 		$fields = isset( $args['search_fields'] ) ? (array) $args['search_fields'] : array();
-		$map    = self::field_map();
-		$has_content = (bool) get_option( 'nivo_search_index_has_content', 1 );
 
+		// Every field the preset searches must be in the index as it was built;
+		// otherwise the WP_Query path searches them all (e.g. right after the
+		// Index settings changed and before the rebuild finished).
 		foreach ( $fields as $field ) {
-			if ( ! isset( $map[ $field ] ) ) {
-				return false;
-			}
-			if ( 'content' === $map[ $field ] && ! $has_content ) {
+			if ( '' === Index_Fields::label_for( $field ) || ! Index_Fields::is_built( $field ) ) {
 				return false;
 			}
 		}
@@ -86,7 +69,7 @@ class Index_Query {
 	 * Find candidate product IDs for a query, best first.
 	 *
 	 * @param string   $query         Search query (diacritics already normalised or not; tokenised here).
-	 * @param string[] $search_fields Fields to search (title, sku, content, excerpt).
+	 * @param string[] $search_fields Fields to search (see Index_Fields::label_for()).
 	 * @param int      $pool          Maximum candidates to return.
 	 * @return int[]
 	 */
@@ -97,20 +80,24 @@ class Index_Query {
 		$tokens = array_slice( array_values( array_unique( Product_Indexer::tokenize( $query ) ) ), 0, self::MAX_TOKENS );
 		$pool   = max( 1, (int) $pool );
 
-		$map    = self::field_map();
-		$labels = array();
-		foreach ( $search_fields as $field ) {
-			if ( isset( $map[ $field ] ) ) {
-				$labels[ $map[ $field ] ] = true;
-			}
+		$labels = Index_Fields::labels_for( $search_fields );
+		$ids    = array();
+
+		// Product ID: only the whole search ("1234" or "#1234"), never a prefix.
+		if ( in_array( 'id', (array) $search_fields, true ) && preg_match( '/^#?(\d{1,20})$/', trim( (string) $query, " \n\r\t\v\0" ), $id_match ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$id_rows = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT product_id FROM {$table} WHERE field = 'id' AND token = %s LIMIT 1",
+					ltrim( $id_match[1], '0' )
+				)
+			);
+			$ids     = array_map( 'intval', $id_rows );
 		}
-		$labels = array_keys( $labels );
 
 		if ( empty( $labels ) ) {
-			return array();
+			return $ids;
 		}
-
-		$ids = array();
 
 		// Whole-query SKU lookup ("TSHIRT-RED-XL"): the indexer stores the full SKU as one token.
 		$full = strtolower( trim( (string) $query ) );
@@ -123,7 +110,7 @@ class Index_Query {
 					$pool
 				)
 			);
-			$ids = array_map( 'intval', $sku_ids );
+			$ids     = array_merge( $ids, array_map( 'intval', $sku_ids ) );
 		}
 
 		if ( ! empty( $tokens ) ) {

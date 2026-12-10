@@ -139,20 +139,7 @@ class Fuzzy_Search {
 			return array();
 		}
 
-		$map    = array(
-			'title'      => 'title',
-			'sku'        => 'sku',
-			'content'    => 'content',
-			'excerpt'    => 'content',
-			'attributes' => 'attribute',
-		);
-		$labels = array();
-
-		foreach ( (array) $args['search_fields'] as $field ) {
-			if ( isset( $map[ $field ] ) ) {
-				$labels[ $map[ $field ] ] = true;
-			}
-		}
+		$labels = array_fill_keys( Index_Fields::labels_for( (array) $args['search_fields'] ), true );
 
 		if ( ! empty( $args['search_product_categories'] ) ) {
 			$labels['category'] = true;

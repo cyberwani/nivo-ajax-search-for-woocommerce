@@ -234,7 +234,7 @@ class Admin_Settings {
     public function settings_page() {
         $default_preset = get_option( 'nivo_search_default_preset_created' ) ?: '123';
 
-        $allowed_tabs = array( 'settings', 'ranking', 'merchandising', 'synonyms', 'typo-rules', 'help' );
+        $allowed_tabs = array( 'settings', 'index', 'ranking', 'merchandising', 'synonyms', 'typo-rules', 'help' );
         $active_tab   = isset( $_GET['tab'] ) && in_array( $_GET['tab'], $allowed_tabs, true ) // phpcs:ignore WordPress.Security.NonceVerification.Recommended
             ? sanitize_key( $_GET['tab'] ) // phpcs:ignore WordPress.Security.NonceVerification.Recommended
             : 'settings';
@@ -256,6 +256,10 @@ class Admin_Settings {
                 <a href="<?php echo esc_url( admin_url( 'admin.php?page=nivo-search&tab=settings' ) ); ?>"
                     class="nav-tab<?php echo 'settings' === $active_tab ? ' nav-tab-active' : ''; ?>">
                     <?php esc_html_e( 'Settings', 'nivo-ajax-search-for-woocommerce' ); ?>
+                </a>
+                <a href="<?php echo esc_url( admin_url( 'admin.php?page=nivo-search&tab=index' ) ); ?>"
+                    class="nav-tab<?php echo 'index' === $active_tab ? ' nav-tab-active' : ''; ?>">
+                    <?php esc_html_e( 'Index', 'nivo-ajax-search-for-woocommerce' ); ?>
                 </a>
                 <a href="<?php echo esc_url( admin_url( 'admin.php?page=nivo-search&tab=ranking' ) ); ?>"
                     class="nav-tab<?php echo 'ranking' === $active_tab ? ' nav-tab-active' : ''; ?>">
@@ -280,7 +284,9 @@ class Admin_Settings {
                 </a>
             </nav>
 
-            <?php if ( 'ranking' === $active_tab ) : ?>
+            <?php if ( 'index' === $active_tab ) : ?>
+                <?php do_action( 'nivo_render_index_tab' ); ?>
+            <?php elseif ( 'ranking' === $active_tab ) : ?>
                 <?php do_action( 'nivo_render_ranking_tab' ); ?>
             <?php elseif ( 'merchandising' === $active_tab ) : ?>
                 <?php do_action( 'nivo_render_merch_tab' ); ?>

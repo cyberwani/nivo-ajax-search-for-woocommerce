@@ -25,4 +25,19 @@ jQuery(document).ready(function ($) {
         palettes: true
     });
 
+    // Show a sub-option (taxonomy list, custom field keys) only while its toggle is on.
+    // style.display, not the hidden attribute: .nivo-setting-row sets display:flex.
+    $('[data-nivo-reveal]').each(function () {
+        var toggle = this;
+        var target = document.getElementById( toggle.getAttribute( 'data-nivo-reveal' ) );
+        if ( ! target ) {
+            return;
+        }
+        var sync = function () {
+            target.style.display = toggle.checked ? '' : 'none';
+        };
+        $( toggle ).on( 'change', sync );
+        sync();
+    });
+
 });
